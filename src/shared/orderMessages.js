@@ -34,17 +34,53 @@ export function normalizeWhatsAppMessage(value) {
 
 export function createWhatsAppUrl(phone, message) {
   const normalizedMessage = normalizeWhatsAppMessage(message);
-  return `https://wa.me/${normalizeWhatsAppPhone(phone)}?text=${encodeURIComponent(normalizedMessage)}`;
+  // Usamos api.whatsapp.com/send directamente para evitar el redirect 302 de wa.me,
+  // cuyo servidor corrompe emojis fuera del BMP (U+1F000+) convirtiéndolos en U+FFFD.
+  return `https://api.whatsapp.com/send/?phone=${normalizeWhatsAppPhone(phone)}&text=${encodeURIComponent(normalizedMessage)}`;
+}
+
+function resolveItemNote(item) {
+  if (!item || typeof item !== 'object') return '';
+  const candidates = [item.notes, item.observations, item.observaciones, item.chef_user_note]
+    .map((val) => String(val || '').trim())
+    .filter(Boolean);
+  const unique = [];
+  for (const part of candidates) {
+    if (unique.some((existing) => existing.toLowerCase().includes(part.toLowerCase()))) {
+      continue;
+    }
+    const containedIdx = unique.findIndex((existing) => part.toLowerCase().includes(existing.toLowerCase()));
+    if (containedIdx >= 0) {
+      unique[containedIdx] = part;
+    } else {
+      unique.push(part);
+    }
+  }
+  return unique.join(' \u2014 ');
+}
+
+function resolveOrderNote(customer = {}) {
+  if (!customer || typeof customer !== 'object') return '';
+  const candidates = [customer.comment, customer.notes, customer.observations, customer.observaciones]
+    .map((val) => String(val || '').trim())
+    .filter(Boolean);
+  const unique = [];
+  for (const part of candidates) {
+    if (!unique.some((existing) => existing.toLowerCase() === part.toLowerCase())) {
+      unique.push(part);
+    }
+  }
+  return unique.join(' | ');
 }
 
 function paymentLines({ paymentMethod, cashAmount, change, transferBank }) {
   const isCash = String(paymentMethod || '').toLowerCase() === 'efectivo';
-  const lines = [`${WHATSAPP_ICONS.card} Medio de pago: ${isCash ? 'Efectivo' : 'Transferencia'}`];
+  const lines = [`*Medio de Pago:* ${WHATSAPP_ICONS.card} ${isCash ? 'Efectivo' : 'Transferencia'}`];
   if (isCash) {
-    lines.push(`${WHATSAPP_ICONS.cash} Paga con: ${formatCop(cashAmount)}`);
-    lines.push(`${WHATSAPP_ICONS.change} Cambio: ${formatCop(change)}`);
+    lines.push(`*Paga con:* ${WHATSAPP_ICONS.cash} ${formatCop(cashAmount)}`);
+    lines.push(`*Cambio:* ${WHATSAPP_ICONS.change} ${formatCop(change)}`);
   } else if (transferBank) {
-    lines.push(`${WHATSAPP_ICONS.bank} Entidad: ${transferBank}`);
+    lines.push(`*Banco:* ${transferBank}`);
   }
   return lines;
 }
@@ -58,71 +94,82 @@ export function buildNewOrderWhatsAppMessage({
   deliveryFee = 0,
   total = 0,
   change = 0,
-  restaurantName = 'Distrito BG',
+  restaurantName = 'Distric House',
 }) {
   const orderNumber = String(orderId || 0).padStart(4, '0');
   const isDelivery = String(customer.deliveryType || '').toLowerCase() === 'domicilio';
+  const cleanName = String(customer.name || '').trim();
   const lines = [
-    `${WHATSAPP_ICONS.burger} NUEVA ORDEN #${orderNumber}`,
+    `*NUEVA ORDEN (#${orderNumber})*`,
     '',
-    `Hola ${restaurantName}, soy ${customer.name}. Me gustaría hacer un pedido.`,
+    `Hola *${restaurantName}*, soy *${cleanName}*, Me gustaría hacer un pedido.`,
     '',
-    'Datos del cliente',
-    `Cliente: ${customer.name}`,
-    `Teléfono: ${customer.phone}`,
+    '*Datos del cliente*',
+    `*Nombre*: ${cleanName}`,
+    `*Teléfono*: ${customer.phone}`,
+    `*Entrega:* ${isDelivery ? `${WHATSAPP_ICONS.delivery} A Domicilio` : `${WHATSAPP_ICONS.store} Recoger en local`}`,
     '',
   ];
 
   if (isDelivery) {
     lines.push(
-      `${WHATSAPP_ICONS.delivery} Entrega a domicilio`,
-      `Dirección: ${customer.address || ''}`,
-      `Barrio: ${customer.barrio || ''}`,
+      '*Entrega a domicilio*',
+      `*Dirección:* ${String(customer.address || '').trim()}`,
+      `*Barrio:* ${String(customer.barrio || '').trim()}`,
     );
-    if (customer.apartment) lines.push(`Apartamento: ${customer.apartment}`);
-    if (customer.tower) lines.push(`Torre: ${customer.tower}`);
-    if (customer.floor) lines.push(`Piso: ${customer.floor}`);
-    if (customer.reference) lines.push(`Referencia: ${customer.reference}`);
+    if (customer.apartment) lines.push(`*Apartamento:* ${String(customer.apartment).trim()}`);
+    if (customer.tower) lines.push(`*Torre:* ${String(customer.tower).trim()}`);
+    if (customer.floor) lines.push(`*Piso:* ${String(customer.floor).trim()}`);
+    if (customer.reference && String(customer.reference).trim()) {
+      lines.push(`*Referencia:* ${String(customer.reference).trim()}`);
+    }
+    lines.push(`*Rastrear pedido:* ${WHATSAPP_ICONS.tracking} ${trackingUrl}`);
   } else {
     lines.push(
-      `${WHATSAPP_ICONS.store} RECOGER EN LOCAL`,
+      '*RECOGER EN LOCAL*',
       '',
-      `${WHATSAPP_ICONS.pin} ${restaurantName}`,
+      `${WHATSAPP_ICONS.pin} *${restaurantName}*`,
       'Tu pedido estará disponible para recoger en nuestro establecimiento.',
+      `*Rastrear pedido:* ${WHATSAPP_ICONS.tracking} ${trackingUrl}`
     );
   }
 
   lines.push(
     '',
-    `${WHATSAPP_ICONS.tracking} Rastrear pedido:`,
-    trackingUrl,
-    '',
-    `${WHATSAPP_ICONS.cart} Detalle del pedido`,
+    '*Detalle del pedido*',
     '',
   );
   items.forEach((item) => {
     const quantity = Number(item.quantity || item.qty || 1);
     lines.push(`\u2022 ${quantity}x ${item.title || item.name || 'Producto'} \u2014 ${formatCop(Number(item.price || 0) * quantity)}`);
+    const itemNote = resolveItemNote(item);
+    if (itemNote) {
+      lines.push(`   ${WHATSAPP_ICONS.note} _Observación: ${itemNote}_`);
+    }
   });
-  if (customer.comment) lines.push('', `${WHATSAPP_ICONS.note} Observaciones: ${customer.comment}`);
+
+  const generalNote = resolveOrderNote(customer);
+  if (generalNote) {
+    lines.push('', `${WHATSAPP_ICONS.note} *Notas / Observaciones:* ${generalNote}`);
+  }
+
   lines.push('', ...paymentLines({
     paymentMethod: customer.paymentMethod,
     cashAmount: customer.cashAmount,
     change,
     transferBank: customer.transferBank === 'nequi' ? 'Nequi' : customer.transferBank ? 'Llave Bre-B' : '',
   }));
-  if (isDelivery && Number(deliveryFee) > 0) lines.push(`${WHATSAPP_ICONS.delivery} Domicilio: ${formatCop(deliveryFee)}`);
+  if (isDelivery && Number(deliveryFee) > 0) lines.push(`*Domicilio:* ${formatCop(deliveryFee)}`);
   lines.push(
+    `*Total a pagar:* ${formatCop(total || (Number(subtotal) + Number(deliveryFee)))}`,
     '',
-    `TOTAL A PAGAR: ${formatCop(total || (Number(subtotal) + Number(deliveryFee)))}`,
-    '',
-    `¡Gracias por elegir ${restaurantName}! ${WHATSAPP_ICONS.heart}`,
+    `*¡Gracias por elegir ${restaurantName}!* ${WHATSAPP_ICONS.heart}`,
   );
   return normalizeWhatsAppMessage(lines.join('\n'));
 }
 
 export function buildReadyOrderWhatsAppMessage({
-  orderId, trackingUrl, restaurantName = 'Distrito BG', deliveryType,
+  orderId, trackingUrl, restaurantName = 'Distric House', deliveryType,
   providerType, externalCompanyName, status,
 }) {
   const orderNumber = String(orderId || 0).padStart(4, '0');
